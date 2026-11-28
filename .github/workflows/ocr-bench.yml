@@ -171,6 +171,35 @@ jobs:
             --config skill/config/ensemble.json \
             --cache "$CACHE"
 
+      - name: Accuracy-only verdict (time is reported, never fails the step)
+        if: ${{ inputs.mode == 'golden' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          out = Path("${{ runner.temp }}/golden-out")
+          for kind in ("cold", "warm"):
+              rep = json.loads((out / kind / "golden-compare.json").read_text())
+              rows = rep["metrics"]
+              acc = {m: rows[m] for m in ("word_accuracy", "cer", "reading_order") if m in rows}
+              failed = [m for m, r in acc.items() if r.get("pass") is False]
+              verdict = {
+                  "verdict_accuracy_only": "pass" if acc and not failed else "reject",
+                  "failed_accuracy_metrics": failed,
+                  "accuracy": acc,
+                  "time_s": rows.get("time_s"),
+                  "verdict_all_metrics": rep.get("verdict"),
+                  "note": "Accuracy metrics decide. time_s is the accepted two-model Tier 1 cost.",
+              }
+              (out / kind / "accuracy-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+              print(kind, verdict["verdict_accuracy_only"], "all_metrics:", verdict["verdict_all_metrics"])
+              for m, r in acc.items():
+                  print("  ", m, "baseline", r["baseline"], "candidate", r["candidate"], "pass", r["pass"])
+              t = rows.get("time_s") or {}
+              print("   time_s baseline", t.get("baseline"), "candidate", t.get("candidate"))
+          PY
+
       - name: Commit golden ensemble results to raw-exam docs/plan/bench/golden-ensemble/
         if: ${{ inputs.mode == 'golden' }}
         working-directory: raw
@@ -182,6 +211,7 @@ jobs:
             cp "${{ runner.temp }}/golden-out/$kind/ensemble-golden.json" "$DEST/$kind/"
             cp "${{ runner.temp }}/golden-out/$kind/candidate.json" "$DEST/$kind/"
             cp "${{ runner.temp }}/golden-out/$kind/golden-compare.json" "$DEST/$kind/"
+            cp "${{ runner.temp }}/golden-out/$kind/accuracy-verdict.json" "$DEST/$kind/"
           done
           echo "skill_ref=${{ inputs.skill_ref }} run_id=${{ github.run_id }}" > "$DEST/run-info.txt"
           git config user.name "CertPassly Team"
