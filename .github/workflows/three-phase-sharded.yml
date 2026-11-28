@@ -1,0 +1,726 @@
+name: Three-phase exam run (sharded OCR ensemble)
+
+# Sharded OCR ensemble run (FULL-PLAN section 12, step 8). Separate from
+# three-phase-exam.yml so the default path never changes.
+# split: page range split of a committed run's split.json and media/src,
+#   outputs the shard matrix. shards.json is rebuilt in each job (the split
+#   is deterministic) and its sha256 is checked, so no exam text leaves
+#   the private repo.
+# ocr: one job per shard, real models (same pinned installs as ocr-bench),
+#   time guard, then commits the shard output and cache to private raw-exam
+#   (never as public artifacts, because they hold question text).
+# run: merges the shards and runs run_three_phase.py --ocr ensemble, then
+#   saves results to raw-exam like three-phase-exam.yml. Promote is always
+#   false and the AI vision provider is always none.
+
+on:
+  workflow_dispatch:
+    inputs:
+      exam_code:
+        description: "Exact exams/ folder name in private raw-exam"
+        required: true
+        type: string
+        default: AZ-900
+      source_run:
+        description: "Committed run id whose extracted/split.json and media/src are split"
+        required: true
+        type: string
+        default: "46092989201"
+      skill_ref:
+        description: "certpassly-exam-skill ref (full commit SHA)"
+        required: true
+        type: string
+      max_images_per_shard:
+        description: "Max images per shard"
+        required: false
+        type: string
+        default: "250"
+      time_budget_minutes:
+        description: "Shard OCR time guard in minutes (job timeout is 90)"
+        required: false
+        type: string
+        default: "75"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: three-phase-sharded-${{ inputs.exam_code }}
+  cancel-in-progress: false
+
+jobs:
+  split:
+    if: ${{ github.repository == 'mathorax1-hue/exam' && github.event.repository.fork == false && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      exam_code: ${{ steps.params.outputs.exam_code }}
+      source_run: ${{ steps.params.outputs.source_run }}
+      skill_ref: ${{ steps.params.outputs.skill_ref }}
+      max_images: ${{ steps.params.outputs.max_images }}
+      budget: ${{ steps.params.outputs.budget }}
+      matrix: ${{ steps.split.outputs.matrix }}
+      shards_sha: ${{ steps.split.outputs.shards_sha }}
+    steps:
+      - name: Check owner trigger and inputs
+        id: params
+        env:
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          INPUT_CODE: ${{ inputs.exam_code }}
+          INPUT_RUN: ${{ inputs.source_run }}
+          INPUT_SKILL: ${{ inputs.skill_ref }}
+          INPUT_MAX: ${{ inputs.max_images_per_shard }}
+          INPUT_BUDGET: ${{ inputs.time_budget_minutes }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          if os.environ.get("ACTOR") != os.environ.get("OWNER"):
+              sys.exit("only the repository owner may start this run")
+          code = (os.environ.get("INPUT_CODE") or "").strip()
+          run = (os.environ.get("INPUT_RUN") or "").strip()
+          skill = (os.environ.get("INPUT_SKILL") or "").strip()
+          mx = (os.environ.get("INPUT_MAX") or "250").strip()
+          budget = (os.environ.get("INPUT_BUDGET") or "75").strip()
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,39}", code):
+              sys.exit("Invalid exam code")
+          if not re.fullmatch(r"[0-9]{5,20}", run):
+              sys.exit("Invalid source run")
+          if not re.fullmatch(r"[0-9a-f]{40}", skill):
+              sys.exit("Invalid skill ref (full SHA required)")
+          if not re.fullmatch(r"[0-9]{1,4}", mx) or int(mx) < 10:
+              sys.exit("Invalid max images per shard")
+          if not re.fullmatch(r"[0-9]{1,2}", budget) or not (5 <= int(budget) <= 82):
+              sys.exit("Invalid time budget")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("exam_code=%s\nsource_run=%s\nskill_ref=%s\nmax_images=%s\nbudget=%s\n" % (code, run, skill, mx, budget))
+          print("inputs_ok")
+          PY
+
+      - name: Check out private raw-exam (split.json and media/src only)
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/raw-exam
+          token: ${{ secrets.CERTPASSLY_REPOS_PAT }}
+          path: raw
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            exams/${{ steps.params.outputs.exam_code }}/runs/${{ steps.params.outputs.source_run }}/extracted/split.json
+            exams/${{ steps.params.outputs.exam_code }}/runs/${{ steps.params.outputs.source_run }}/media/src/**
+
+      - name: Check out shared skill
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/certpassly-exam-skill
+          ref: ${{ steps.params.outputs.skill_ref }}
+          path: skill
+          persist-credentials: false
+
+      - name: Split page ranges
+        id: split
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+          SRC_RUN: ${{ steps.params.outputs.source_run }}
+          MAX_IMAGES: ${{ steps.params.outputs.max_images }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          R="raw/exams/${EXAM_CODE}/runs/${SRC_RUN}"
+          python3 skill/scripts/split_page_ranges.py \
+            --split "$R/extracted/split.json" \
+            --media-dir "$R/media/src" \
+            --max-images-per-shard "$MAX_IMAGES" --exam "$EXAM_CODE" \
+            --output out/shards.json > /dev/null
+          python3 - <<'PY'
+          import hashlib, json, os
+          raw = open("out/shards.json", "rb").read()
+          d = json.loads(raw)
+          idx = [s["shard_index"] for s in d["shards"]]
+          print("shard_count=%d total_images=%d total_questions=%d" % (d["shard_count"], d["total_images"], d["total_questions"]))
+          for s in d["shards"]:
+              print("shard %d: questions=%d images=%d" % (s["shard_index"], len(s["question_ids"]), s["image_count"]))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=%s\n" % json.dumps(idx))
+              fh.write("shards_sha=%s\n" % hashlib.sha256(raw).hexdigest())
+          PY
+
+  ocr:
+    needs: split
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        shard: ${{ fromJSON(needs.split.outputs.matrix) }}
+    steps:
+      - name: Check out private raw-exam (split.json and media/src only)
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/raw-exam
+          token: ${{ secrets.CERTPASSLY_REPOS_PAT }}
+          path: raw
+          lfs: false
+          persist-credentials: true
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            exams/${{ needs.split.outputs.exam_code }}/runs/${{ needs.split.outputs.source_run }}/extracted/split.json
+            exams/${{ needs.split.outputs.exam_code }}/runs/${{ needs.split.outputs.source_run }}/media/src/**
+
+      - name: Check out shared skill
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/certpassly-exam-skill
+          ref: ${{ needs.split.outputs.skill_ref }}
+          path: skill
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: skill/pyproject.toml
+
+      - name: Install system OCR
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr poppler-utils
+
+      - name: Install OCR models (same pins as ocr-bench)
+        env:
+          PIP_INDEX_URL: https://pypi.org/simple
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.5.1+cpu torchvision==0.20.1+cpu
+          python3 -m pip install paddlepaddle==2.6.2 paddleocr==2.8.1
+          python3 -m pip install rapidocr-onnxruntime==1.4.4 "python-doctr[torch]==0.10.0"
+          python3 -m pip install transformers==4.57.6 pillow
+          python3 -m pip install einops timm verovio accelerate qwen-vl-utils
+          python3 -m pip install "numpy<2"
+          python3 -m pip list | grep -iE "numpy|torch|paddle|rapidocr|doctr|transformers"
+
+      - name: Rebuild shards.json and check it matches the split job
+        env:
+          EXAM_CODE: ${{ needs.split.outputs.exam_code }}
+          SRC_RUN: ${{ needs.split.outputs.source_run }}
+          MAX_IMAGES: ${{ needs.split.outputs.max_images }}
+          WANT_SHA: ${{ needs.split.outputs.shards_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          R="raw/exams/${EXAM_CODE}/runs/${SRC_RUN}"
+          python3 skill/scripts/split_page_ranges.py \
+            --split "$R/extracted/split.json" --media-dir "$R/media/src" \
+            --max-images-per-shard "$MAX_IMAGES" --exam "$EXAM_CODE" \
+            --output out/shards.json > /dev/null
+          test "$(sha256sum out/shards.json | cut -d' ' -f1)" = "$WANT_SHA"
+          echo "shards_sha_ok"
+
+      - name: OCR ensemble on shard ${{ matrix.shard }} (time guard)
+        env:
+          EXAM_CODE: ${{ needs.split.outputs.exam_code }}
+          SRC_RUN: ${{ needs.split.outputs.source_run }}
+          BUDGET: ${{ needs.split.outputs.budget }}
+          SHARD: ${{ matrix.shard }}
+          HF_HOME: ${{ runner.temp }}/hf-cache
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-cache
+        run: |
+          set -euo pipefail
+          python3 skill/scripts/run_ocr_shard.py \
+            --shards-file out/shards.json --shard-index "$SHARD" \
+            --images-dir "raw/exams/${EXAM_CODE}/runs/${SRC_RUN}/media/src" \
+            --out out --config skill/config/ensemble.json \
+            --cache out/ocr-cache --time-budget-minutes "$BUDGET"
+
+      - name: Commit shard output and cache to private raw-exam
+        env:
+          EXAM_CODE: ${{ needs.split.outputs.exam_code }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          DEST="raw/exams/${EXAM_CODE}/ocr-shards/${GITHUB_RUN_ID}"
+          mkdir -p "$DEST/shard-${SHARD}" "$DEST/ocr-cache"
+          cp out/shard-${SHARD}/ensemble.json out/shard-${SHARD}/timing.json "$DEST/shard-${SHARD}/"
+          if [ -d out/ocr-cache ]; then cp -a out/ocr-cache/. "$DEST/ocr-cache/"; fi
+          git -C raw sparse-checkout add "exams/${EXAM_CODE}/ocr-shards/${GITHUB_RUN_ID}/**" > /dev/null 2>&1 || true
+          git -C raw config user.name "CertPassly Team"
+          git -C raw config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C raw add --sparse -- "exams/${EXAM_CODE}/ocr-shards/${GITHUB_RUN_ID}" > /dev/null
+          git -C raw commit -q -m "ocr(${EXAM_CODE}): ensemble shard ${SHARD}, run ${GITHUB_RUN_ID}" > /dev/null
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if git -C raw pull -q --rebase origin main > /dev/null 2>&1 && git -C raw push -q origin HEAD:main > /dev/null 2>&1; then
+              echo "pushed shard ${SHARD}"
+              exit 0
+            fi
+            git -C raw rebase --abort > /dev/null 2>&1 || true
+            sleep $((5 + attempt * 3))
+          done
+          echo "git_push_failed"
+          exit 1
+
+  run:
+    needs: [split, ocr]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      exam_code: ${{ steps.params.outputs.exam_code }}
+      results_pushed: ${{ steps.save.outputs.results_pushed }}
+      skill_ref: ${{ steps.params.outputs.skill_ref }}
+    env:
+      UPSTREAM_PIN: c8d4400598c225c6a32f029f28ca24429649edd6
+    steps:
+      - name: Carry the checked inputs (promote false, provider none)
+        id: params
+        env:
+          EXAM_CODE: ${{ needs.split.outputs.exam_code }}
+          SKILL_REF: ${{ needs.split.outputs.skill_ref }}
+        run: |
+          {
+            echo "exam_code=${EXAM_CODE}"
+            echo "skill_ref=${SKILL_REF}"
+            echo "promote=false"
+            echo "use_committed_ai_reads=true"
+            echo "ai_vision_provider=none"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out private raw-exam
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/raw-exam
+          token: ${{ secrets.CERTPASSLY_REPOS_PAT }}
+          path: raw
+          lfs: false
+          persist-credentials: true
+
+      - name: Fetch only this exam PDF from Git LFS
+        working-directory: raw
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+        run: |
+          set -euo pipefail
+          git lfs install --local >/dev/null
+          git lfs pull --include="exams/${EXAM_CODE}/source/*" --exclude="" >/dev/null
+
+      - name: Check out shared skill
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/certpassly-exam-skill
+          ref: ${{ steps.params.outputs.skill_ref }}
+          path: skill
+          persist-credentials: false
+
+      - name: Check out pinned upstream v1.3.1
+        uses: actions/checkout@v4
+        with:
+          repository: msaqlainhaneef1/certpassly-exam-pipeline
+          ref: c8d4400598c225c6a32f029f28ca24429649edd6
+          path: upstream
+          persist-credentials: false
+
+      - name: Confirm upstream pin
+        run: test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_PIN"
+
+      - name: Apply skill patches to pinned upstream
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          applied=0
+          for p in skill/patches/upstream/v1.3.1-*.patch; do
+            echo "Applying $p"
+            git -C upstream apply --whitespace=nowarn "$GITHUB_WORKSPACE/$p"
+            applied=$((applied+1))
+          done
+          echo "applied_patch_count=$applied"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: upstream/requirements.txt
+
+      - name: Install PDF tools if missing
+        run: |
+          set -euo pipefail
+          if command -v pdftohtml >/dev/null && command -v pdftoppm >/dev/null && command -v tesseract >/dev/null; then
+            echo "poppler and tesseract already present"
+          else
+            sudo apt-get update -o Acquire::Retries=3
+            sudo apt-get install -y -o Acquire::Retries=3 poppler-utils tesseract-ocr
+          fi
+          echo "pdftotext_ok tesseract_ok"
+
+      - name: Install pinned upstream
+        run: python -m pip install -q -e ./upstream
+
+      - name: Merge the OCR shards
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+          SRC_RUN: ${{ needs.split.outputs.source_run }}
+          MAX_IMAGES: ${{ needs.split.outputs.max_images }}
+          WANT_SHA: ${{ needs.split.outputs.shards_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          R="raw/exams/${EXAM_CODE}/runs/${SRC_RUN}"
+          python skill/scripts/split_page_ranges.py \
+            --split "$R/extracted/split.json" --media-dir "$R/media/src" \
+            --max-images-per-shard "$MAX_IMAGES" --exam "$EXAM_CODE" \
+            --output out/shards.json > /dev/null
+          test "$(sha256sum out/shards.json | cut -d' ' -f1)" = "$WANT_SHA"
+          S="raw/exams/${EXAM_CODE}/ocr-shards/${GITHUB_RUN_ID}"
+          test -d "$S"
+          for d in "$S"/shard-*; do cp -a "$d" out/; done
+          python skill/scripts/merge_ocr_shards.py \
+            --shards-file out/shards.json --shards-dir out \
+            --output out/ensemble.json
+
+      - name: Run three phases with the OCR ensemble (quiet public log)
+        id: phase
+        env:
+          PYTHONUNBUFFERED: "1"
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+          CERTPASSLY_AI_VISION_PROVIDER: none
+          CERTPASSLY_AI_VISION_ENABLED: "false"
+          CERTPASSLY_USE_COMMITTED_AI_READS: ${{ steps.params.outputs.use_committed_ai_reads }}
+          CERTPASSLY_PRIVATE_LOG: ${{ runner.temp }}/private-run.log
+        run: |
+          set -euo pipefail
+          echo "billed_repository=${GITHUB_REPOSITORY}"
+          RAW_SHA="$(git -C raw rev-parse HEAD)"
+          READY_ROOT="$RUNNER_TEMP/ready-dry"
+          set +e
+          python skill/scripts/run_three_phase.py \
+            --exam "$EXAM_CODE" \
+            --workspace "$RUNNER_TEMP/work" \
+            --upstream "$GITHUB_WORKSPACE/upstream" \
+            --raw-dir "$GITHUB_WORKSPACE/raw/exams/$EXAM_CODE" \
+            --exam-links "$GITHUB_WORKSPACE/raw/catalog/exam-links.csv" \
+            --ready-root "$READY_ROOT" \
+            --raw-commit "$RAW_SHA" \
+            --private-log "$CERTPASSLY_PRIVATE_LOG" \
+            --ocr ensemble \
+            --ensemble-report "$GITHUB_WORKSPACE/out/ensemble.json" \
+            --ensemble-config "$GITHUB_WORKSPACE/skill/config/ensemble.json"
+          PHASE_RC=$?
+          set -e
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$GITHUB_STEP_SUMMARY" ]; then
+            python skill/scripts/check_log_leak.py \
+              --log "$GITHUB_STEP_SUMMARY" \
+              --site-file "$RUNNER_TEMP/work/out/$EXAM_CODE/$EXAM_CODE.site-format.v2.json" \
+              --export-dir "$RUNNER_TEMP/work/out/$EXAM_CODE/export" \
+              --raw-dir "$GITHUB_WORKSPACE/raw/exams/$EXAM_CODE"
+          fi
+          echo "phase_rc=$PHASE_RC" >> "$GITHUB_OUTPUT"
+          exit "$PHASE_RC"
+
+      - name: Safe failure summary (counts and error type only)
+        if: ${{ failure() && steps.phase.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+          PHASE_RC: ${{ steps.phase.outputs.phase_rc }}
+        run: |
+          set +e
+          LOG="${{ runner.temp }}/private-run.log"
+          OUT="${{ runner.temp }}/failure-summary.txt"
+          : > "$OUT"
+          if [ -f "$LOG" ]; then
+            python3 - "$LOG" "$OUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          traceback_re = re.compile(r"^Traceback\b")
+          file_re = re.compile(r"^  File ")
+          exc_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b")
+          stage_re = re.compile(r"==== stage (\S+) failed for \S+ \(exit (\d+)\) ====")
+          subfail_re = re.compile(r"FAILED exit (\d+)")
+          kept = []
+          with open(log_path, encoding="utf-8", errors="replace") as fh:
+              for line in fh:
+                  s = line.rstrip("\n")
+                  if traceback_re.match(s) or file_re.match(s):
+                      kept.append(s)
+                  elif exc_re.match(s):
+                      kept.append(s.split(":", 1)[0].strip())
+                  else:
+                      m = stage_re.search(s)
+                      if m:
+                          kept.append("stage=%s exit=%s" % (m.group(1), m.group(2)))
+                      else:
+                          m2 = subfail_re.search(s)
+                          if m2:
+                              kept.append("failed_exit=%s" % m2.group(1))
+          with open(out_path, "a", encoding="utf-8") as fh:
+              for s in kept[-30:]:
+                  fh.write(s + "\n")
+              fh.write("exam_code=%s\n" % (os.environ.get("EXAM_CODE") or ""))
+              fh.write("phase_rc=%s\n" % (os.environ.get("PHASE_RC") or ""))
+          PY
+          else
+            echo "private log missing" >> "$OUT"
+          fi
+          if python skill/scripts/check_log_leak.py \
+            --log "$OUT" \
+            --site-file "$RUNNER_TEMP/work/out/$EXAM_CODE/$EXAM_CODE.site-format.v2.json" \
+            --export-dir "$RUNNER_TEMP/work/out/$EXAM_CODE/export" \
+            --raw-dir "$GITHUB_WORKSPACE/raw/exams/$EXAM_CODE" > /dev/null 2>&1; then
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "failure summary withheld: leak scan did not pass" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit 0
+
+      - name: Save reports into private raw-exam
+        id: save
+        if: ${{ !cancelled() }}
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/work/out/$EXAM_CODE"
+          if [ ! -d "$SRC" ]; then
+            echo "results_pushed=false" >> "$GITHUB_OUTPUT"
+            echo "No output directory."
+            exit 0
+          fi
+          DEST="raw/exams/${EXAM_CODE}/runs/${GITHUB_RUN_ID}"
+          mkdir -p "$DEST"
+          cp -a "$SRC/." "$DEST/"
+          mkdir -p "$DEST/ocr-ensemble"
+          cp "$GITHUB_WORKSPACE/out/shards.json" "$GITHUB_WORKSPACE/out/ensemble.json" "$DEST/ocr-ensemble/"
+          for t in "$GITHUB_WORKSPACE"/out/shard-*/timing.json; do
+            k="$(basename "$(dirname "$t")")"
+            cp "$t" "$DEST/ocr-ensemble/${k}-timing.json"
+          done
+          # Never copy the captured private log or the owner PDF into git.
+          rm -f "$DEST/private-run.log"
+          find "$DEST" -type f -name '*.pdf' -delete
+          # Keep git quiet so file names never reach the public log.
+          echo "dest_file_count=$(find "$DEST" -type f | wc -l)"
+          git -C raw config core.safecrlf false
+          git -C raw sparse-checkout disable > /dev/null 2>&1 || true
+          git -C raw lfs install --local > /dev/null 2>&1 || true
+          export GIT_SAVE_ERR="$RUNNER_TEMP/git-save.err"
+          ADD_PATHS=("exams/${EXAM_CODE}/runs/${GITHUB_RUN_ID}")
+          if [ -e "raw/exams/${EXAM_CODE}/questions-index.json" ]; then
+            ADD_PATHS+=("exams/${EXAM_CODE}/questions-index.json")
+          fi
+          if [ -e "raw/exams/${EXAM_CODE}/changes" ]; then
+            ADD_PATHS+=("exams/${EXAM_CODE}/changes")
+          fi
+          if ! git -C raw add -- "${ADD_PATHS[@]}" \
+            > /dev/null 2> "$GIT_SAVE_ERR"; then
+            python3 - <<'PY'
+          import os
+          path = os.environ["GIT_SAVE_ERR"]
+          text = open(path, errors="replace").read().lower()
+          reason = "other"
+          for key, label in (
+              ("sparse-checkout", "sparse"),
+              ("pathspec", "pathspec"),
+              ("did not match", "pathspec"),
+              ("git-lfs", "lfs"),
+              ("safecrlf", "crlf"),
+              ("permission", "permission"),
+              ("index.lock", "index_lock"),
+              ("not a git repository", "not_repo"),
+              ("disk", "disk"),
+          ):
+              if key in text:
+                  reason = label
+                  break
+          print("git_add_failed reason=%s err_bytes=%s" % (reason, os.path.getsize(path)))
+          PY
+            exit 1
+          fi
+          if git -C raw diff --cached --quiet; then
+            echo "results_pushed=false" >> "$GITHUB_OUTPUT"
+            echo "No new raw-exam files."
+          else
+            git -C raw config user.name "CertPassly Team"
+            git -C raw config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git -C raw commit -q -m "results(${EXAM_CODE}): three-phase run ${GITHUB_RUN_ID}" > /dev/null 2> "$RUNNER_TEMP/git-save.err"; then
+              echo "git_commit_failed"
+              exit 1
+            fi
+            pushed=false
+            for attempt in 1 2 3 4 5; do
+              if git -C raw pull -q --rebase origin main > /dev/null 2> "$RUNNER_TEMP/git-save.err" && git -C raw push -q origin HEAD:main > /dev/null 2> "$RUNNER_TEMP/git-save.err"; then
+                pushed=true
+                break
+              fi
+              echo "git_push_attempt_${attempt}_failed; retrying with a fresh rebase"
+              git -C raw rebase --abort > /dev/null 2>&1 || true
+              sleep 5
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "git_push_failed"
+              exit 1
+            fi
+            echo "results_pushed=true" >> "$GITHUB_OUTPUT"
+            echo "results_pushed=true"
+          fi
+          rm -f "$RUNNER_TEMP/git-save.err"
+
+      - name: Public-safe summary
+        if: ${{ !cancelled() }}
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = os.path.join(os.environ["RUNNER_TEMP"], "work", "out", os.environ["EXAM_CODE"], "phase-reports", "public-summary.json")
+          data = json.load(open(path, encoding="utf-8"))
+          printed = {k: v for k, v in data.items() if k != "promotion_blockers"}
+          printed["billed_repository"] = os.environ.get("GITHUB_REPOSITORY")
+          print(json.dumps(printed, indent=2))
+          PY
+
+  leak-check-public-log:
+    needs: run
+    if: ${{ always() && needs.run.result != 'skipped' && github.repository == 'mathorax1-hue/exam' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Download the completed run job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXAM_CODE: ${{ needs.run.outputs.exam_code }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/publog"
+          JOB_ID="$(python3 - <<'PY'
+          import json, os, urllib.request
+          url = "https://api.github.com/repos/%s/actions/runs/%s/jobs?per_page=20" % (
+              os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"])
+          req = urllib.request.Request(url)
+          req.add_header("Accept", "application/vnd.github+json")
+          req.add_header("X-GitHub-Api-Version", "2022-11-28")
+          req.add_header("User-Agent", "certpassly-exam-pipeline")
+          req.add_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode())
+          exam = (os.environ.get("EXAM_CODE") or "").strip()
+          matches = []
+          for job in data.get("jobs") or []:
+              name = job.get("name") or ""
+              if job.get("id") and (name == "run" or name.endswith(" / run")):
+                  matches.append(job)
+          chosen = None
+          if len(matches) == 1:
+              chosen = matches[0]
+          elif exam:
+              for job in matches:
+                  if exam in (job.get("name") or ""):
+                      chosen = job
+                      break
+          if not chosen:
+              raise SystemExit("run_job_id_missing")
+          print(chosen["id"])
+          PY
+          )"
+          echo "run_job_id=${JOB_ID}"
+          export JOB_ID
+          export ZIP_PATH="$RUNNER_TEMP/publog.zip"
+          attempts=0
+          ok=0
+          while [ "$attempts" -lt 12 ]; do
+            attempts=$((attempts+1))
+            rm -f "$ZIP_PATH"
+            if gh api --allow-escape-sequences \
+              "/repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/logs" \
+              > "$ZIP_PATH"; then
+              if python3 - <<'PY'
+          import os, shutil, zipfile
+          src = os.environ["ZIP_PATH"]
+          dest = os.path.join(os.environ["RUNNER_TEMP"], "publog")
+          os.makedirs(dest, exist_ok=True)
+          with open(src, "rb") as fh:
+              head = fh.read(4)
+          if head.startswith(b"PK"):
+              zipfile.ZipFile(src).extractall(dest)
+          else:
+              shutil.copyfile(src, os.path.join(dest, "run-job.log"))
+          found = False
+          for root, _dirs, files in os.walk(dest):
+              if files:
+                  found = True
+                  break
+          raise SystemExit(0 if found else 1)
+          PY
+              then
+                ok=1
+                break
+              fi
+            fi
+            sleep 5
+          done
+          rm -f "$ZIP_PATH"
+          if [ "$ok" != "1" ]; then
+            echo "leak_check=fail reason=log_download_failed"
+            exit 2
+          fi
+          echo "log_download=ok"
+
+      - name: Check out pushed raw-exam results
+        if: ${{ needs.run.outputs.results_pushed == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/raw-exam
+          token: ${{ secrets.CERTPASSLY_REPOS_PAT }}
+          path: raw-results
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            exams/${{ needs.run.outputs.exam_code }}/runs/${{ github.run_id }}/**
+            exams/${{ needs.run.outputs.exam_code }}/source/**
+
+      - name: Check out the leak scanner
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/certpassly-exam-skill
+          ref: ${{ needs.run.outputs.skill_ref }}
+          path: skill-scan
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+
+      - name: Scan the public run log
+        env:
+          EXAM_CODE: ${{ needs.run.outputs.exam_code }}
+          RESULTS_PUSHED: ${{ needs.run.outputs.results_pushed }}
+        run: |
+          set -euo pipefail
+          ARGS=(--log "$RUNNER_TEMP/publog" --output "$RUNNER_TEMP/leak-check-public-log.json")
+          SITE="raw-results/exams/${EXAM_CODE}/runs/${GITHUB_RUN_ID}/${EXAM_CODE}.site-format.v2.json"
+          EXPORT="raw-results/exams/${EXAM_CODE}/runs/${GITHUB_RUN_ID}/export"
+          RAW="raw-results/exams/${EXAM_CODE}"
+          if [ "${RESULTS_PUSHED}" = "true" ] && [ -f "$SITE" ]; then
+            ARGS+=(--site-file "$SITE")
+          fi
+          if [ "${RESULTS_PUSHED}" = "true" ] && [ -d "$EXPORT" ]; then
+            ARGS+=(--export-dir "$EXPORT")
+          fi
+          if [ "${RESULTS_PUSHED}" = "true" ] && [ -d "$RAW" ]; then
+            ARGS+=(--raw-dir "$RAW")
+          fi
+          python3 skill-scan/scripts/check_log_leak.py "${ARGS[@]}"
+          rm -rf "$RUNNER_TEMP/publog"
