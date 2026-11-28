@@ -22,7 +22,7 @@ concurrency:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - name: Check out private raw-exam (images and manifest)
         uses: actions/checkout@v4
@@ -75,6 +75,7 @@ jobs:
           python3 -m pip list | grep -iE "numpy|torch|paddle|rapidocr|doctr|transformers|einops|timm|verovio|accelerate|qwen"
 
       - name: Run the OCR benchmark (counts only in the log)
+        timeout-minutes: 140
         env:
           HF_HOME: ${{ runner.temp }}/hf-cache
           HF_HUB_CACHE: ${{ runner.temp }}/hf-cache
