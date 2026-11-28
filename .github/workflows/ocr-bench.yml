@@ -11,6 +11,14 @@ on:
         description: "Comma-separated models (default: all)"
         required: false
         default: "tesseract,rapidocr,paddleocr,doctr,florence2,smoldocling,gotocr,qwen2vl"
+      mode:
+        description: "bench (default, the OCR benchmark) or golden (run the OCR ensemble on the golden set)"
+        required: false
+        type: choice
+        options:
+          - bench
+          - golden
+        default: bench
 
 permissions:
   contents: read
@@ -75,6 +83,7 @@ jobs:
           python3 -m pip list | grep -iE "numpy|torch|paddle|rapidocr|doctr|transformers|einops|timm|verovio|accelerate|qwen"
 
       - name: Run the OCR benchmark (counts only in the log)
+        if: ${{ inputs.mode != 'golden' }}
         timeout-minutes: 140
         env:
           HF_HOME: ${{ runner.temp }}/hf-cache
@@ -101,6 +110,7 @@ jobs:
           python3 skill/scripts/check_log_leak.py --log "${{ runner.temp }}/bench-out/bench.md" || true
 
       - name: Commit results to raw-exam docs/plan/bench/
+        if: ${{ inputs.mode != 'golden' }}
         working-directory: raw
         run: |
           set -euo pipefail
@@ -116,3 +126,75 @@ jobs:
             git pull --rebase origin main && git push origin main && break
             sleep 5
           done
+
+      - name: Run the OCR ensemble on the golden set (cold, then warm cache)
+        if: ${{ inputs.mode == 'golden' }}
+        timeout-minutes: 100
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-cache
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-cache
+        run: |
+          set -euo pipefail
+          IMG="${{ runner.temp }}/golden-images"
+          OUT="${{ runner.temp }}/golden-out"
+          CACHE="${{ runner.temp }}/golden-ocr-cache"
+          mkdir -p "$IMG" "$OUT/cold" "$OUT/warm"
+          python3 - <<'PY'
+          import hashlib, json, shutil, sys
+          from pathlib import Path
+          man = json.loads(Path("raw/docs/golden/manifest.json").read_text())
+          src = Path("raw/exams/AZ-900/runs/46092989201/media/src")
+          dst = Path("${{ runner.temp }}/golden-images")
+          bad = 0
+          for entry in man["images"]:
+              name = entry["image"]
+              shutil.copyfile(src / name, dst / name)
+              got = hashlib.sha256((dst / name).read_bytes()).hexdigest()
+              if got != entry["image_sha256"]:
+                  print("sha256 mismatch for", name)
+                  bad += 1
+          print("copied", len(man["images"]), "images, sha256 mismatches:", bad)
+          sys.exit(1 if bad else 0)
+          PY
+          echo "== cold run (empty cache) =="
+          python3 skill/scripts/run_ensemble_golden.py \
+            --manifest raw/docs/golden/manifest.json \
+            --images-dir "$IMG" \
+            --out "$OUT/cold" \
+            --config skill/config/ensemble.json \
+            --cache "$CACHE"
+          echo "== warm run (same cache) =="
+          python3 skill/scripts/run_ensemble_golden.py \
+            --manifest raw/docs/golden/manifest.json \
+            --images-dir "$IMG" \
+            --out "$OUT/warm" \
+            --config skill/config/ensemble.json \
+            --cache "$CACHE"
+
+      - name: Commit golden ensemble results to raw-exam docs/plan/bench/golden-ensemble/
+        if: ${{ inputs.mode == 'golden' }}
+        working-directory: raw
+        run: |
+          set -euo pipefail
+          DEST="docs/plan/bench/golden-ensemble"
+          mkdir -p "$DEST/cold" "$DEST/warm"
+          for kind in cold warm; do
+            cp "${{ runner.temp }}/golden-out/$kind/ensemble-golden.json" "$DEST/$kind/"
+            cp "${{ runner.temp }}/golden-out/$kind/candidate.json" "$DEST/$kind/"
+            cp "${{ runner.temp }}/golden-out/$kind/golden-compare.json" "$DEST/$kind/"
+          done
+          echo "skill_ref=${{ inputs.skill_ref }} run_id=${{ github.run_id }}" > "$DEST/run-info.txt"
+          git config user.name "CertPassly Team"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$DEST"
+          git commit -q -m "docs(plan): golden ensemble results, run ${{ github.run_id }}" || { echo "nothing to commit"; exit 0; }
+          for attempt in 1 2 3 4 5; do
+            if git pull -q --rebase origin main && git push -q origin HEAD:main; then
+              echo "pushed"
+              exit 0
+            fi
+            git rebase --abort > /dev/null 2>&1 || true
+            sleep 5
+          done
+          echo "git_push_failed"
+          exit 1
