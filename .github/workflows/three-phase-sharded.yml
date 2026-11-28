@@ -206,6 +206,16 @@ jobs:
           python3 -m pip install "numpy<2"
           python3 -m pip list | grep -iE "numpy|torch|paddle|rapidocr|doctr|transformers"
 
+      - name: Restore the OCR model pack
+        uses: actions/cache/restore@v4
+        with:
+          fail-on-cache-miss: false
+          key: ocr-models-v1-smoldocling-ce51f56-paddle281-doctr0100
+          path: |
+            ${{ runner.temp }}/hf-cache
+            ~/.paddleocr
+            ~/.cache/doctr
+
       - name: Rebuild shards.json and check it matches the split job
         env:
           EXAM_CODE: ${{ needs.split.outputs.exam_code }}

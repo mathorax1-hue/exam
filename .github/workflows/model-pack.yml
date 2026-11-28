@@ -1,0 +1,141 @@
+name: OCR model pack
+
+# Downloads the ensemble OCR models once and saves them as one Actions
+# cache. three-phase-sharded.yml and ocr-bench.yml restore the same key
+# before OCR runs. Models are not stored in git.
+# Pack: SmolDocling-256M-preview at ce51f56c, PaddleOCR 2.8.1 lang=en
+# models, and docTR 0.10.0 default pretrained weights. RapidOCR ships
+# in pip. Tesseract is apt. About 1.1 GB.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocr-model-pack
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HF_HOME: ${{ runner.temp }}/hf-cache
+      HF_HUB_CACHE: ${{ runner.temp }}/hf-cache
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OCR libraries (same pins as ocr-bench)
+        env:
+          PIP_INDEX_URL: https://pypi.org/simple
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.5.1+cpu torchvision==0.20.1+cpu
+          python3 -m pip install paddlepaddle==2.6.2 paddleocr==2.8.1
+          python3 -m pip install rapidocr-onnxruntime==1.4.4 "python-doctr[torch]==0.10.0"
+          python3 -m pip install transformers==4.57.6 pillow
+          python3 -m pip install einops timm verovio accelerate qwen-vl-utils
+          python3 -m pip install "numpy<2"
+          python3 -m pip list | grep -iE "numpy|torch|paddle|rapidocr|doctr|transformers|huggingface"
+
+      - name: Restore the OCR model pack
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          fail-on-cache-miss: false
+          key: ocr-models-v1-smoldocling-ce51f56-paddle281-doctr0100
+          path: |
+            ${{ runner.temp }}/hf-cache
+            ~/.paddleocr
+            ~/.cache/doctr
+
+      - name: Download the OCR models
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-cache
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-cache
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+
+          hf_home = os.environ["HF_HOME"]
+          cache_dir = os.environ.get("HF_HUB_CACHE", hf_home)
+          os.makedirs(hf_home, exist_ok=True)
+
+          revision = "ce51f56c4ebe36e0b1c3a55f67b261ba22a50bf8"
+          print("downloading SmolDocling revision", revision)
+          path = snapshot_download(
+              repo_id="ds4sd/SmolDocling-256M-preview",
+              revision=revision,
+              cache_dir=cache_dir,
+          )
+          print("smoldocling_ok", path)
+
+          print("loading PaddleOCR 2.8.1 to fetch det/rec/cls models")
+          from paddleocr import PaddleOCR
+          PaddleOCR(use_angle_cls=True, lang="en")
+          print("paddleocr_ok")
+
+          print("loading docTR 0.10.0 to fetch det/rec models")
+          from doctr.models import ocr_predictor
+          ocr_predictor(pretrained=True)
+          print("doctr_ok")
+
+          home = Path.home()
+          paddle = home / ".paddleocr"
+          doctr_root = home / ".cache" / "doctr"
+          need_paddle = [
+              "en_PP-OCRv3_det_infer",
+              "en_PP-OCRv4_rec_infer",
+              "ch_ppocr_mobile_v2.0_cls_infer",
+          ]
+
+          def found(root, name):
+              if not root.exists():
+                  return False
+              return any(p.name == name or p.name.startswith(name) for p in root.rglob("*"))
+
+          missing = [n for n in need_paddle if not found(paddle, n)]
+          doctr_files = []
+          models_dir = doctr_root / "models"
+          if models_dir.is_dir():
+              doctr_files = sorted(p.name for p in models_dir.glob("*.pt"))
+          print("doctr_files", ",".join(doctr_files) if doctr_files else "(none)")
+          if missing:
+              raise SystemExit("missing PaddleOCR model files: " + ", ".join(missing))
+          if not doctr_files:
+              raise SystemExit("no docTR model files under ~/.cache/doctr/models")
+          print("expected_files_ok")
+          PY
+
+      - name: Save the OCR model pack
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ocr-models-v1-smoldocling-ce51f56-paddle281-doctr0100
+          path: |
+            ${{ runner.temp }}/hf-cache
+            ~/.paddleocr
+            ~/.cache/doctr
+
+      - name: Show pack size (names and sizes only)
+        run: |
+          set -euo pipefail
+          echo "cache_hit=${{ steps.restore.outputs.cache-hit }}"
+          du -sh "${{ runner.temp }}/hf-cache" ~/.paddleocr ~/.cache/doctr 2>/dev/null || true
+          echo "== huggingface =="
+          find "${{ runner.temp }}/hf-cache" -maxdepth 3 -type d -printf '%p\n' 2>/dev/null | head -40 || true
+          echo "== paddleocr =="
+          find ~/.paddleocr -maxdepth 4 -printf '%p %s\n' 2>/dev/null | head -80 || true
+          echo "== doctr =="
+          find ~/.cache/doctr -maxdepth 3 -printf '%p %s\n' 2>/dev/null | head -40 || true
