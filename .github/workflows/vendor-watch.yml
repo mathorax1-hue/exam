@@ -1,0 +1,86 @@
+name: Vendor watch
+
+# Weekly check of official vendor exam pages (FULL-PLAN section 18.2).
+# Stores sha256 plus date in private raw-exam docs/watch/vendor-watch-state.json
+# and appends to docs/watch/vendor-watch-report.md only when a page changed.
+# Never changes the site or the question bank.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      skill_ref:
+        description: "certpassly-exam-skill ref (commit SHA preferred)"
+        required: false
+        type: string
+        default: cc1a7ba925b81281ee187a9bc25687a976da7c05
+
+permissions:
+  contents: read
+
+concurrency:
+  group: certpassly-vendor-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out skill
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/certpassly-exam-skill
+          ref: ${{ inputs.skill_ref || 'cc1a7ba925b81281ee187a9bc25687a976da7c05' }}
+          path: skill
+          persist-credentials: false
+
+      - name: Check out private raw-exam
+        uses: actions/checkout@v4
+        with:
+          repository: mathorax1-hue/raw-exam
+          token: ${{ secrets.CERTPASSLY_REPOS_PAT }}
+          path: raw
+          lfs: false
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run vendor watch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p raw/docs/watch
+          python skill/scripts/vendor_watch.py \
+            --config skill/config/vendor-watch.json \
+            --state raw/docs/watch/vendor-watch-state.json \
+            --report raw/docs/watch/vendor-watch-report.md
+
+      - name: Save state and report into raw-exam
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C raw add docs/watch/vendor-watch-state.json
+          if [ -f raw/docs/watch/vendor-watch-report.md ]; then git -C raw add docs/watch/vendor-watch-report.md; fi
+          if git -C raw diff --cached --quiet; then
+            echo "No vendor watch changes."
+            exit 0
+          fi
+          git -C raw config user.name "CertPassly Team"
+          git -C raw config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C raw commit -q -m "watch: vendor watch run ${GITHUB_RUN_ID}"
+          for attempt in 1 2 3 4 5; do
+            if git -C raw pull -q --rebase origin main && git -C raw push -q origin HEAD:main; then
+              echo "pushed"
+              exit 0
+            fi
+            git -C raw rebase --abort > /dev/null 2>&1 || true
+            sleep 5
+          done
+          echo "git_push_failed"
+          exit 1
