@@ -494,6 +494,19 @@ jobs:
           fi
           exit 0
 
+      - name: Build the review pack and page
+        if: always() && steps.phase.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          EXAM_CODE: ${{ steps.params.outputs.exam_code }}
+        run: |
+          OUT="$RUNNER_TEMP/work/out/$EXAM_CODE"
+          if [ ! -f "$OUT/export/fidelity.json" ]; then echo "no fidelity report, review pack skipped"; exit 0; fi
+          python3 skill/scripts/build_review_pack.py --run-dir "$OUT" --exam-code "$EXAM_CODE" \
+            --run-id "$GITHUB_RUN_ID" --out-dir "$OUT/review/$GITHUB_RUN_ID" > /dev/null
+          python3 skill/scripts/render_review_page.py --pack-dir "$OUT/review/$GITHUB_RUN_ID" \
+            --out "$OUT/review/$GITHUB_RUN_ID/index.html" > /dev/null
+          echo "review pack built for run $GITHUB_RUN_ID"
       - name: Save reports into private raw-exam
         id: save
         if: ${{ !cancelled() }}
